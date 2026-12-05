@@ -17,7 +17,9 @@
 | D5 性能与服务 | 多线程 matmul（按行切分）、量化矩阵乘内核、内存复用；HTTP `/api/generate`、`/api/chat` | 0.5B Q4 在 8 核 CPU ≥ 10 token/s；curl 流式返回 |
 | D6 模型管理与健壮性 | `ryai pull/list/show/rm`（本地模型目录 + 校验和）、上下文长度限制、OOM 友好报错 | pull 模型 → run → serve → 客户端调用端到端可用 |
 
-## 当前状态：D1 已落地（GGUF 读取 + 反量化）
+## 当前状态：D1 与 D2 已落地（GGUF 读取 + 反量化 + 分词器）
+
+### D1（已完成）
 
 D1 验收项已通过（合成夹具对拍，尚未与真实 llama.cpp 模型抽检）：
 
@@ -34,20 +36,51 @@ D1 验收项已通过（合成夹具对拍，尚未与真实 llama.cpp 模型抽
 张量布局地基（D1 前置）仍在 `源/模型.心`：`模型新建` / `张量登记` / `量化字节`
 （F32 128 / F16 64 / Q8_0 34 / Q4_0 18 字节每 32 元素块）/ `向上对齐`（纯整数循环）。
 
-已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；反量化暂不覆盖 K 系量化。
+### D2（已完成，2026-12-05）
+
+- `源/gguf.心` 新增第三轮元数据解析：`tokenizer.ggml.model` / `tokens` / `scores` /
+  `token_type` / `merges` / `bos_token_id` / `eos_token_id` / `unknown_token_id` /
+  `padding_token_id` / `add_bos_token` / `add_eos_token`；数组元素逐项拷出映射区，
+  缺省 token_type 补 0，llama 缺省 add_bos = 1；对外提供词数 / 词 / 类型 / 分数 /
+  合并数 / 合并 / Bos / Eos / Unk / Pad / 加Bos / 加Eos 访问函数。
+- `源/分词.心`：
+  - SentencePiece（Llama）：空格→`▁`、首段补 `▁`，按最长匹配（上限 64 字符）切分；
+    未命中按 UTF-8 字节回退 `<0xXX>`（缺省 `<unk>`）。
+  - byte-level BPE（Qwen2 / GPT-2）：字节↔可见码点映射后，按 merges 的 rank 反复合并
+    最小 rank 邻对（同 rank 左优先）。
+  - 特殊 token：`token_type` 为 2/3/4 的条目按字面最长匹配，优先于普通切分；
+    解码时跳过 2/3/4/5。
+  - 解码：token → UTF-8 字节（`▁`→空格、字节码点反映射）→ 文本；
+    词表 / merges / 特殊表按（词数，首词）自动重建，同一进程可切换模型。
+- `示例/ryai.心`：新增 `ryai tok <模型.gguf> <文本>`（打印 ids 与片段）与
+  `ryai detok <模型.gguf> <id...>`（把 id 还原为文本）。
+- 验收：`工具/合成分词.py` 生成 llama/qwen 两套 GGUF 夹具 + 各 120 行语料与期望；
+  `示例/分词验收.心` 对 240 行逐 token 比对并做 decode 往返，另覆盖特殊 token、
+  add_bos、`<0x7E>` 字节回退、GPT-2 字节映射 0..255 往返；`工具/分词验收.sh`
+  再对 `tok` / `detok` 命令行各做一次对拍。
+
+D2 已知局限：本机无真实 GGUF 与 llama.cpp，未做真实模型 tokenize 对拍；SPM 采用最长匹配
+而非 Viterbi（scores 已解析但未参与切分）；BPE 预切分为简化的字符类扫描（非 Qwen2 完整
+正则），连续空白 / 标点组合的分段可能与官方实现不同；特殊 token 仅按 token_type 2/3/4 匹配。
+
+D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；反量化暂不覆盖 K 系量化。
 
 ## 目录结构
 
 ```
 源/配置.心      量化类型、块字节数、张量槽布局
 源/模型.心      张量登记、对齐、字节数计算
-源/gguf.心      GGUF 头 / 元数据 KV / 张量表 / 权重反量化
+源/gguf.心      GGUF 头 / 元数据 KV / 张量表 / 权重反量化 / 分词器元数据
+源/分词.心      SentencePiece 与 byte-level BPE 编码 / 解码 / 特殊 token
 示例/冒烟.心    骨架冒烟（对齐 / 量化字节 / 张量布局 / 越界序号）
-示例/ryai.心    CLI：info / dump
+示例/ryai.心    CLI：info / dump / tok / detok
+示例/分词验收.心 D2 分词验收（逐 token 对拍 + 往返 + 特殊 token + 字节映射）
 工具/构建.sh    调用日月编译器构建示例
 工具/运行.sh    运行示例并打印退出码
-工具/合成gguf.py 生成 GGUF v3 夹具与期望文件
+工具/合成gguf.py 生成 D1 GGUF v3 夹具与期望文件
+工具/合成分词.py 生成 D2 分词 GGUF 夹具、语料与期望
 工具/验收.sh    D1 验收（生成夹具 → 构建 → info/dump → 对拍）
+工具/分词验收.sh D2 验收（生成夹具 → 构建 → 分词验收 + tok/detok 对拍）
 ```
 
 ## 构建与运行
@@ -57,9 +90,13 @@ D1 验收项已通过（合成夹具对拍，尚未与真实 llama.cpp 模型抽
 ```bash
 /bin/bash 工具/构建.sh 冒烟
 /bin/bash 工具/运行.sh 冒烟
+
+/bin/bash 工具/验收.sh        # D1
+/bin/bash 工具/分词验收.sh    # D2
 ```
 
-构建产物写入 `构建/`（已忽略）。冒烟示例全部断言通过时退出码为 0，并打印 `=== ryai 骨架通过 ===`。
+构建产物写入 `构建/`（已忽略）。冒烟示例全部断言通过时退出码为 0，并打印 `=== ryai 骨架通过 ===`；
+分词验收通过时打印 `=== ryai 分词通过 ===`。
 
 ## 约定
 
