@@ -16,6 +16,9 @@ TMP=阶段/run验收
 mkdir -p "$TMP"
 fail=0
 
+# 夹具：基础夹具 + EOS 夹具（eos = 贪心首 token）
+python 工具/合成前向.py > /dev/null || { echo "夹具生成失败"; exit 1; }
+
 h() { sha256sum "$1" | cut -d' ' -f1; }
 
 # 1) 确定性：同一组参数两次输出完全一致
@@ -59,6 +62,15 @@ if [ "$(h "$TMP/g1.txt")" = "$(h "$TMP/g2.txt")" ] && [ -s "$TMP/g1.txt" ]; then
   echo "一致: 贪心可复现"
 else
   echo "不一致: 贪心可复现"; fail=1
+fi
+
+# 5) EOS 停止：夹具把 eos 设为贪心首 token，应在第一步即停止（输出仅换行）
+"$BIN" run 测试/前向_eos.gguf "$PROMPT" --temp 0 --max-new 4 > "$TMP/eos.txt" || { echo "run 失败"; exit 1; }
+EOSN=$(tr -d '\r\n' < "$TMP/eos.txt" | wc -c | tr -d ' ')
+if [ "$EOSN" = "0" ]; then
+  echo "一致: EOS 立即停止"
+else
+  echo "不一致: EOS 立即停止（残留 $EOSN 字节）"; fail=1
 fi
 
 exit $fail

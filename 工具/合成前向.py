@@ -199,7 +199,7 @@ def 前向(记号表):
     return 前向中间(记号表)
 
 
-def 写文件():
+def 写文件(文件名="前向.gguf", eos=-1):
     os.makedirs(测试, exist_ok=True)
     词表 = ["t%d" % i for i in range(词表大小)]
     元数据项 = [
@@ -217,6 +217,9 @@ def 写文件():
         元_浮点32("llama.attention.layer_norm_rms_epsilon", 范数Eps),
         元_浮点32("llama.rope.freq_base", Rope基),
     ]
+    # eos >= 0 时追加 eos_token_id，供 D4 生成停止分支验收。
+    if eos >= 0:
+        元数据项.append(元_无符号32("tokenizer.ggml.eos_token_id", eos))
     元数据 = b"".join(元数据项)
     头 = (b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(张量列表))
           + struct.pack("<Q", len(元数据项)))
@@ -239,7 +242,7 @@ def 写文件():
         if 需要 > 0:
             文件体 += b"\x00" * 需要
         文件体 += 数据
-    模型路径 = os.path.join(测试, "前向.gguf")
+    模型路径 = os.path.join(测试, 文件名)
     with open(模型路径, "wb") as 文件:
         文件.write(文件体)
     对数 = 前向(记号)
@@ -250,7 +253,12 @@ def 写文件():
     print("已生成 %s (%d 字节)，数据区起 %d，张量 %d，元数据 %d"
           % (模型路径, len(文件体), 数据区起, len(张量列表), len(元数据项)))
     print("最后一次前向 logits 前 4 个: %s" % ", ".join(format(v, ".6g") for v in 对数[:4]))
+    return 对数
 
 
 if __name__ == "__main__":
-    写文件()
+    对数 = 写文件()
+    # 贪心首 token = 最大 logits（平局取小索引），与日月排序后取第一个一致。
+    贪心 = max(range(len(对数)), key=lambda i: 对数[i])
+    写文件("前向_eos.gguf", 贪心)
+    print("EOS 夹具: 前向_eos.gguf，eos_token_id = t%d" % 贪心)
