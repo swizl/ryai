@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
 # 合成极小 LLaMA GGUF 夹具（D3 单步前向验收）
-#
-# 生成：
-#   测试/前向.gguf      2 层、16 维、4 头 / 2 KV 头、SwiGLU、全 F32 权重
-#   测试/前向_记号.txt  3 个 token id（每行一个）
-#   测试/前向_期望.txt  最后一个位置的 24 个 logits（每行一个，f32 精确十进制）
-#
-# 期望值由本脚本内独立的 Python 前向实现按与 源/前向.心 相同的运算顺序计算：
-#   · 激活一律 f32 存放（每次写入前舍入），点积 / RMS 和用双精度累加；
-#   · RoPE 为 NeoX 式前后半配对；GQA 分组复用 KV 头；
-#   · SwiGLU 的 exp 用 E**x；softmax 两遍（先求 max，再 exp）。
-#
-# 用法：python 工具/合成前向.py
-
 import math
 import os
 import random
@@ -20,8 +7,6 @@ import struct
 
 根 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 测试 = os.path.join(根, "测试")
-os.makedirs(测试, exist_ok=True)
-
 对齐 = 32
 
 
@@ -53,12 +38,11 @@ def f32(x):
     return struct.unpack("<f", struct.pack("<f", x))[0]
 
 
-# ==================== 超参数 ====================
 嵌入维度 = 16
 注意力头 = 4
 头数KV = 2
-头维 = 嵌入维度 // 注意力头          # 4
-KV维度 = 头数KV * 头维               # 8
+头维 = 嵌入维度 // 注意力头
+KV维度 = 头数KV * 头维
 前馈维度 = 32
 层数 = 2
 词表大小 = 24
@@ -66,9 +50,8 @@ KV维度 = 头数KV * 头维               # 8
 Rope基 = 10000.0
 记号 = [5, 1, 9]
 
-# ==================== 权重（固定种子） ====================
 随机 = random.Random(20261205)
-张量列表 = []  # (名, 维表, 平铺 f32 值)
+张量列表 = []
 
 
 def 造矩阵(名, 行宽, 行数):
@@ -96,53 +79,6 @@ for 层 in range(层数):
     造矩阵(前缀 + "ffn_up.weight", 嵌入维度, 前馈维度)
     造矩阵(前缀 + "ffn_down.weight", 前馈维度, 嵌入维度)
 
-# ==================== GGUF 写盘 ====================
-词表 = ["t%d" % i for i in range(词表大小)]
-元数据项 = [
-    元_字符串("general.architecture", "llama"),
-    元_字符串("general.name", "ryai-forward-toy"),
-    元_无符号32("general.file_type", 0),
-    元_无符号32("general.alignment", 对齐),
-    元_字符串("tokenizer.ggml.model", "llama"),
-    元_字符串数组("tokenizer.ggml.tokens", 词表),
-    元_无符号32("llama.block_count", 层数),
-    元_无符号32("llama.embedding_length", 嵌入维度),
-    元_无符号32("llama.attention.head_count", 注意力头),
-    元_无符号32("llama.attention.head_count_kv", 头数KV),
-    元_无符号32("llama.feed_forward_length", 前馈维度),
-    元_浮点32("llama.attention.layer_norm_rms_epsilon", 范数Eps),
-    元_浮点32("llama.rope.freq_base", Rope基),
-]
-元数据 = b"".join(元数据项)
-
-头 = (b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(张量列表))
-      + struct.pack("<Q", len(元数据项)))
-
-信息 = b""
-偏移 = 0
-数据块 = []
-for 名, 维表, 平铺 in 张量列表:
-    数据 = b"".join(struct.pack("<f", v) for v in 平铺)
-    信息 += 串(名) + struct.pack("<I", len(维表))
-    for 维 in 维表:
-        信息 += struct.pack("<Q", 维)
-    信息 += struct.pack("<I", 0) + struct.pack("<Q", 偏移)
-    数据块.append((偏移, 数据))
-    偏移 = (偏移 + len(数据) + 对齐 - 1) // 对齐 * 对齐
-
-前部 = 头 + 元数据 + 信息
-数据区起 = (len(前部) + 对齐 - 1) // 对齐 * 对齐
-文件体 = 前部 + b"\x00" * (数据区起 - len(前部))
-for 起点, 数据 in 数据块:
-    需要 = 起点 - (len(文件体) - 数据区起)
-    if 需要 > 0:
-        文件体 += b"\x00" * 需要
-    文件体 += 数据
-模型路径 = os.path.join(测试, "前向.gguf")
-with open(模型路径, "wb") as 文件:
-    文件.write(文件体)
-
-# ==================== Python 参考前向 ====================
 张 = {}
 for 名, 维表, 平铺 in 张量列表:
     行宽 = 维表[0]
@@ -150,7 +86,6 @@ for 名, 维表, 平铺 in 张量列表:
     张[名] = (行宽, 行数, 平铺)
 
 
-# y[o] = Σ_i x[i] * W[o*行宽 + i]，双精度累加后回写 f32
 def 矩阵乘(名, x):
     行宽, 行数, 平铺 = 张[名]
     out = []
@@ -162,7 +97,6 @@ def 矩阵乘(名, x):
     return out
 
 
-# RMSNorm：out = x * (1/sqrt(mean(x^2)+eps)) * w，逐元素回写 f32
 def 范归一(名, x):
     行宽, _, 权 = 张[名]
     和 = 0.0
@@ -172,7 +106,6 @@ def 范归一(名, x):
     return [f32(值 * 逆 * w) for 值, w in zip(x, 权)]
 
 
-# NeoX 式 RoPE：每个头内前半 j 与后半 j+头维/2 配对
 def 旋转(vec, 头数, 位置):
     跨 = 头维 // 2
     for h in range(头数):
@@ -189,7 +122,6 @@ def 旋转(vec, 头数, 位置):
             vec[道 + 跨] = f32(x0 * s + x1 * c)
 
 
-# 单位置 t 的因果多头注意力（GQA）
 def 注意力(查, 键, 值, t):
     out = [0.0] * (注意力头 * 头维)
     组 = 注意力头 // 头数KV
@@ -225,7 +157,7 @@ def 注意力(查, 键, 值, t):
     return out
 
 
-def 前向(记号表):
+def 前向中间(记号表):
     总令牌 = len(记号表)
     隐 = [[0.0] * 嵌入维度 for _ in range(总令牌)]
     for t, tid in enumerate(记号表):
@@ -263,14 +195,62 @@ def 前向(记号表):
     return 矩阵乘("output.weight", 末)
 
 
-对数 = 前向(记号)
+def 前向(记号表):
+    return 前向中间(记号表)
 
-with open(os.path.join(测试, "前向_记号.txt"), "w", encoding="utf-8", newline="\n") as 文件:
-    文件.write("\n".join(str(x) for x in 记号) + "\n")
 
-with open(os.path.join(测试, "前向_期望.txt"), "w", encoding="utf-8", newline="\n") as 文件:
-    文件.write("\n".join(format(v, ".17g") for v in 对数) + "\n")
+def 写文件():
+    os.makedirs(测试, exist_ok=True)
+    词表 = ["t%d" % i for i in range(词表大小)]
+    元数据项 = [
+        元_字符串("general.architecture", "llama"),
+        元_字符串("general.name", "ryai-forward-toy"),
+        元_无符号32("general.file_type", 0),
+        元_无符号32("general.alignment", 对齐),
+        元_字符串("tokenizer.ggml.model", "llama"),
+        元_字符串数组("tokenizer.ggml.tokens", 词表),
+        元_无符号32("llama.block_count", 层数),
+        元_无符号32("llama.embedding_length", 嵌入维度),
+        元_无符号32("llama.attention.head_count", 注意力头),
+        元_无符号32("llama.attention.head_count_kv", 头数KV),
+        元_无符号32("llama.feed_forward_length", 前馈维度),
+        元_浮点32("llama.attention.layer_norm_rms_epsilon", 范数Eps),
+        元_浮点32("llama.rope.freq_base", Rope基),
+    ]
+    元数据 = b"".join(元数据项)
+    头 = (b"GGUF" + struct.pack("<I", 3) + struct.pack("<Q", len(张量列表))
+          + struct.pack("<Q", len(元数据项)))
+    信息 = b""
+    偏移 = 0
+    数据块 = []
+    for 名, 维表, 平铺 in 张量列表:
+        数据 = b"".join(struct.pack("<f", v) for v in 平铺)
+        信息 += 串(名) + struct.pack("<I", len(维表))
+        for 维 in 维表:
+            信息 += struct.pack("<Q", 维)
+        信息 += struct.pack("<I", 0) + struct.pack("<Q", 偏移)
+        数据块.append((偏移, 数据))
+        偏移 = (偏移 + len(数据) + 对齐 - 1) // 对齐 * 对齐
+    前部 = 头 + 元数据 + 信息
+    数据区起 = (len(前部) + 对齐 - 1) // 对齐 * 对齐
+    文件体 = 前部 + b"\x00" * (数据区起 - len(前部))
+    for 起点, 数据 in 数据块:
+        需要 = 起点 - (len(文件体) - 数据区起)
+        if 需要 > 0:
+            文件体 += b"\x00" * 需要
+        文件体 += 数据
+    模型路径 = os.path.join(测试, "前向.gguf")
+    with open(模型路径, "wb") as 文件:
+        文件.write(文件体)
+    对数 = 前向(记号)
+    with open(os.path.join(测试, "前向_记号.txt"), "w", encoding="utf-8", newline="\n") as 文件:
+        文件.write("\n".join(str(x) for x in 记号) + "\n")
+    with open(os.path.join(测试, "前向_期望.txt"), "w", encoding="utf-8", newline="\n") as 文件:
+        文件.write("\n".join(format(v, ".17g") for v in 对数) + "\n")
+    print("已生成 %s (%d 字节)，数据区起 %d，张量 %d，元数据 %d"
+          % (模型路径, len(文件体), 数据区起, len(张量列表), len(元数据项)))
+    print("最后一次前向 logits 前 4 个: %s" % ", ".join(format(v, ".6g") for v in 对数[:4]))
 
-print("已生成 %s (%d 字节)，数据区起 %d，张量 %d，元数据 %d"
-      % (模型路径, len(文件体), 数据区起, len(张量列表), len(元数据项)))
-print("最后一次前向 logits 前 4 个: %s" % ", ".join(format(v, ".6g") for v in 对数[:4]))
+
+if __name__ == "__main__":
+    写文件()
