@@ -164,6 +164,9 @@
     0 = Q号;
     0 = K号;
     0 = V号;
+    0 = QB号;
+    0 = KB号;
+    0 = VB号;
     0 = O号;
     0 = 门号;
     0 = 升号;
@@ -224,6 +227,9 @@
                     (l, ".attn_q.weight")层张量 = Q号;
                     (l, ".attn_k.weight")层张量 = K号;
                     (l, ".attn_v.weight")层张量 = V号;
+                    (l, ".attn_q.bias")层张量 = QB号;
+                    (l, ".attn_k.bias")层张量 = KB号;
+                    (l, ".attn_v.bias")层张量 = VB号;
                     (l, ".attn_output.weight")层张量 = O号;
                     (l, ".ffn_norm.weight")层张量 = 范2号;
                     (l, ".ffn_gate.weight")层张量 = 门号;
@@ -234,9 +240,12 @@
                     0 = t;
                     当 (t < 总令牌) {
                         (范号, n_embd, 隐, t * n_embd, 归, 0)RMS归一;
-                        (Q号, n_embd, n_embd, 归, 0, 查, t * n_embd)矩阵乘向量;
-                        (K号, n_embd, kv_dim, 归, 0, 键, t * kv_dim)矩阵乘向量;
-                        (V号, n_embd, kv_dim, 归, 0, 值缓, t * kv_dim)矩阵乘向量;
+                        (Q号, n_embd, n_embd, 归, 0, 查, t * n_embd)矩阵乘向量块;
+                        (K号, n_embd, kv_dim, 归, 0, 键, t * kv_dim)矩阵乘向量块;
+                        (V号, n_embd, kv_dim, 归, 0, 值缓, t * kv_dim)矩阵乘向量块;
+                        如果 (QB号 >= 0) { (QB号, n_embd, 查, t * n_embd)加偏置; }
+                        如果 (KB号 >= 0) { (KB号, kv_dim, 键, t * kv_dim)加偏置; }
+                        如果 (VB号 >= 0) { (VB号, kv_dim, 值缓, t * kv_dim)加偏置; }
                         t + 1 = t;
                     }
 
@@ -258,7 +267,7 @@
                     // 2d) 注意输出投影 + 残差
                     0 = t;
                     当 (t < 总令牌) {
-                        (O号, n_embd, n_embd, 注, t * n_embd, 归, 0)矩阵乘向量;
+                        (O号, n_embd, n_embd, 注, t * n_embd, 归, 0)矩阵乘向量块;
                         (隐, t * n_embd, 归, n_embd)向量加;
                         t + 1 = t;
                     }
@@ -267,8 +276,8 @@
                     0 = t;
                     当 (t < 总令牌) {
                         (范2号, n_embd, 隐, t * n_embd, 归, 0)RMS归一;
-                        (门号, n_embd, n_ff, 归, 0, 门, 0)矩阵乘向量;
-                        (升号, n_embd, n_ff, 归, 0, 升, 0)矩阵乘向量;
+                        (门号, n_embd, n_ff, 归, 0, 门, 0)矩阵乘向量块;
+                        (升号, n_embd, n_ff, 归, 0, 升, 0)矩阵乘向量块;
                         0 = i;
                         当 (i < n_ff) {
                             (门, i * 4)取浮点32 = g;
@@ -280,7 +289,7 @@
                             (升, i * 4, v2)存浮点32;
                             i + 1 = i;
                         }
-                        (投号, n_ff, n_embd, 升, 0, 投, 0)矩阵乘向量;
+                        (投号, n_ff, n_embd, 升, 0, 投, 0)矩阵乘向量块;
                         (隐, t * n_embd, 投, n_embd)向量加;
                         t + 1 = t;
                     }
@@ -289,7 +298,7 @@
 
                 // 3) 输出归一 + 输出投影（最后一个 token）
                 (输出范数号, n_embd, 隐, (总令牌 - 1) * n_embd, 归, 0)RMS归一;
-                (输出投影号, n_embd, n_vocab, 归, 0, 结果, 0)矩阵乘向量;
+                (输出投影号, n_embd, n_vocab, 归, 0, 结果, 0)矩阵乘向量块;
 
                 // 释放临时缓冲（结果 由调用方释放）
                 (隐)释放内存;
