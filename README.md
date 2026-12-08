@@ -17,7 +17,7 @@
 | D5 性能与服务 | 量化矩阵乘内核、内存复用；HTTP `/api/generate`、`/api/chat` | 流式端到端可用；真实模型生成与参考逐 token 对拍；吞吐按实际能力记录 |
 | D6 模型管理与健壮性 | `ryai pull/list/show/rm`（本地模型目录 + 校验和）、上下文长度限制、OOM 友好报错 | pull 模型 → run → serve → 客户端调用端到端可用 |
 
-## 当前状态：D1–D5 已落地（GGUF 读取 + 反量化 + 分词器 + 前向 + KV Cache / 采样 / 流式生成 / HTTP 服务）
+## 当前状态：D1–D6 已落地（GGUF 读取 + 反量化 + 分词器 + 前向 + KV Cache / 采样 / 流式生成 / HTTP 服务 / 模型管理）
 
 ### D1（已完成）
 
@@ -153,6 +153,27 @@ R18（真实模型贪心跨进程不可复现）已修复：根因是运行时�
 
 D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；反量化暂不覆盖 K 系量化。
 
+### D6（实现完成，2026-12-08）
+
+- `源/模型库.心`：模型目录（`RYAI_MODELS` 优先，否则 `%USERPROFILE%\.ryai\models`）、模型名解析
+  （已存在路径优先，其次 `目录/名字`、`目录/名字.gguf`）、`list` / `show` / `rm`、SHA-256 边车
+  `<模型>.sha256`（拉取时写入，`list`/`show` 展示）。
+- `pull`：本地路径（复制）与 `http://` 直链流式下载（`Content-Length` / `chunked` / 读到关闭三种模式）；
+  `https://` 明确提示暂不支持。
+- 上下文限制：`run` / `serve` 新增 `--ctx N`（默认 2048，上限 65536）；`run` 在预填充前校验
+  `提示数 + max-new <= 上限`，`serve` 对超限请求返回 `{"error":"context length exceeded: ..."}` 后
+  正常结束 chunked 响应。
+- OOM 友好报错：KV 缓存分配失败、logits 缓冲分配失败均给出明确提示，并提示可用更小的 `--ctx`。
+- 编译器/运行时新增内建（宿主与自举双链）：`文件SHA256`、`网络连接主机`、`指针有效`
+  （日月层不支持指针与 0 比较，故提供整数判定）。
+- 顺带修复：`/api/tags` 的 chunked 响应此前缺少终止块 `0\r\n\r\n`；`"stream": false` 带空格的 JSON
+  此前会被误判为流式。
+- 验收（2026-12-08）：`pull`（本地 + 本地 `python -m http.server` 直链，SHA-256 与 `Get-FileHash` 一致）
+  → `list` / `show` → `run 名字`（真实模型）→ `serve` + Python 客户端（`/api/tags`、非流式
+  `/api/generate` 返回 `done:true`）→ `rm` 全链路通过；D1–D5 验收与 `run验收.sh` 仍全绿。
+- 局限：`https` 未实现（需 TLS）；模型目录只管理 `.gguf`；名字解析不做模糊/大小写归一；
+  `pull` 无断点续传。
+
 ## 目录结构
 
 ```
@@ -165,8 +186,9 @@ D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；�
 源/缓存前向.心   KV Cache 前向（预填充 / 单步解码 / K/V 逐元素访问）
 源/采样.心      确定性采样（重复惩罚 / 温度 / top-k / top-p / LCG）
 源/服务.心      HTTP 服务（ws2_32 + chunked NDJSON）
+源/模型库.心    模型目录 / pull（本地 + http 流式）/ list / show / rm / SHA-256
 示例/冒烟.心    骨架冒烟（对齐 / 量化字节 / 张量布局 / 越界序号）
-示例/ryai.心    CLI：info / dump / tok / detok / logits / run / serve
+示例/ryai.心    CLI：info / dump / tok / detok / logits / run / serve / list / pull / show / rm
 示例/分词验收.心 D2 分词验收（逐 token 对拍 + 往返 + 特殊 token + 字节映射）
 示例/前向验收.心 D3 前向验收（输出最后位置 logits，供 Python 对拍）
 示例/缓存前向验收.心 D4 缓存验收（预填充 / 解码 / 全量 K/V 输出）
@@ -203,10 +225,19 @@ D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；�
 /bin/bash 工具/采样验收.sh    # D4 采样
 /bin/bash 工具/run验收.sh     # D4 生成
 
+./构建/ryai.exe list
+./构建/ryai.exe pull D:/models/qwen2.5-0.5b-instruct-q4_0.gguf qwen2.5
+./构建/ryai.exe show qwen2.5
+./构建/ryai.exe run qwen2.5 "你好" --ctx 2048 --max-new 32
+./构建/ryai.exe rm qwen2.5
+
 ./构建/ryai.exe run 测试/前向.gguf "t5 t1 t9" --max-new 8 --seed 42
 
-./构建/ryai.exe serve 测试/qwen2.5-0.5b-instruct-q4_0.gguf --port 11434
+./构建/ryai.exe serve qwen2.5 --port 11434 --ctx 2048
 ```
+
+模型目录由 `RYAI_MODELS` 指定；未设置时使用 `%USERPROFILE%\.ryai\models`。模型参数可写已存在的
+文件路径，也可写模型目录中的名字（可省略 `.gguf`）。
 
 构建产物写入 `构建/`（已忽略）。冒烟示例全部断言通过时退出码为 0，并打印 `=== ryai 骨架通过 ===`；
 分词验收通过时打印 `=== ryai 分词通过 ===`。前向验收由 Python 比对脚本打印 `=== ryai 前向通过 ===`。
