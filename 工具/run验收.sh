@@ -64,6 +64,22 @@ else
   echo "不一致: 贪心可复现"; fail=1
 fi
 
+# 4b) R18 回归：真实模型贪心跨进程重复性（模型文件可选，缺失则跳过）
+REAL=测试/qwen2.5-0.5b-instruct-q4_0.gguf
+if [ -f "$REAL" ]; then
+  for k in 1 2 3; do
+    "$BIN" run "$REAL" "Hello, world" --temp 0 --max-new 12 > "$TMP/r$k.txt" 2>/dev/null || { echo "run 失败"; exit 1; }
+  done
+  if [ "$(h "$TMP/r1.txt")" = "$(h "$TMP/r2.txt")" ] && \
+     [ "$(h "$TMP/r1.txt")" = "$(h "$TMP/r3.txt")" ] && [ -s "$TMP/r1.txt" ]; then
+    echo "一致: 真实模型贪心重复性"
+  else
+    echo "不一致: 真实模型贪心重复性"; fail=1
+  fi
+else
+  echo "跳过: 真实模型贪心重复性（缺少 $REAL）"
+fi
+
 # 5) EOS 停止：夹具把 eos 设为贪心首 token，应在第一步即停止（输出仅换行）
 "$BIN" run 测试/前向_eos.gguf "$PROMPT" --temp 0 --max-new 4 > "$TMP/eos.txt" || { echo "run 失败"; exit 1; }
 EOSN=$(tr -d '\r\n' < "$TMP/eos.txt" | wc -c | tr -d ' ')
