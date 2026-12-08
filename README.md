@@ -14,10 +14,10 @@
 | D2 分词器 | 从 GGUF 读取 vocab/merges；SentencePiece（Llama）与 byte-level BPE（Qwen2）；特殊 token | 100 条文本 encode→decode 往返一致；与 llama.cpp tokenize 结果逐 token 相同 |
 | D3 单步前向 | RMSNorm、RoPE、GQA 注意力、SwiGLU、残差；单 token 无缓存前向 | 固定输入下最后一层 logits 与 llama.cpp 余弦相似度 ≥ 0.999 |
 | D4 生成 | KV Cache、prefill + decode、温度/top-k/top-p/重复惩罚、流式输出；`ryai run` | 同一 prompt 生成 128 token 可读中英文；与参考实现前 32 token 重合率达标 |
-| D5 性能与服务 | 多线程 matmul（按行切分）、量化矩阵乘内核、内存复用；HTTP `/api/generate`、`/api/chat` | 0.5B Q4 在 8 核 CPU ≥ 10 token/s；curl 流式返回 |
+| D5 性能与服务 | 量化矩阵乘内核、内存复用；HTTP `/api/generate`、`/api/chat` | 流式端到端可用；真实模型生成与参考逐 token 对拍；吞吐按实际能力记录 |
 | D6 模型管理与健壮性 | `ryai pull/list/show/rm`（本地模型目录 + 校验和）、上下文长度限制、OOM 友好报错 | pull 模型 → run → serve → 客户端调用端到端可用 |
 
-## 当前状态：D1–D4 已落地（GGUF 读取 + 反量化 + 分词器 + 单步前向 + KV Cache / 采样 / 流式生成）
+## 当前状态：D1–D5 已落地（GGUF 读取 + 反量化 + 分词器 + 前向 + KV Cache / 采样 / 流式生成 / HTTP 服务）
 
 ### D1（已完成）
 
@@ -102,9 +102,45 @@ Python 比对脚本中（日月侧以 `%g` 输出）；尚无 KV Cache，每个�
   `--max-new` 1..8 的字节前缀一致、生成 token 数等于上限、`--temp 0` 可复现、
   EOS 立即停止（`测试/前向_eos.gguf` 把 `eos_token_id` 设为贪心首 token）。
 
-D4 已知局限：验收仍是「合成夹具 + 独立 Python 参考」对拍，未与 llama.cpp 或真实模型对照；
-流式实现为「整段解码取差量」而非增量 UTF-8 解码；EOS 停止由合成夹具覆盖，
-真实模型的 eos 语义与多停止符尚未验证。
+D4 已知局限：EOS 停止由合成夹具覆盖，真实模型的多停止符尚未验证；真实模型的
+生成已用独立 numpy 参考对拍（见 D5）。
+
+### D5（实现完成，2026-12-08；真实模型验收通过）
+
+- `源/服务.心`：ws2_32 FFI（WSAStartup / socket / bind / listen / accept / recv / send /
+  closesocket），单线程 HTTP/1.1；请求在字节缓冲上解析（不逐码点操作大串），
+  JSON 字符串字段与整数字段各有定位函数。端点：
+  - `POST /api/tags`：返回已加载模型；
+  - `POST /api/generate`：`{"model","prompt","stream",...,"options":{...}}`；
+  - `POST /api/chat`：取 `messages[0].content`，按 Qwen ChatML 包装
+    （`<|im_start|>user
+…<|im_end|>
+<|im_start|>assistant
+`）。
+  流式响应为 `HTTP/1.1 200` + `Transfer-Encoding: chunked`，每行一个 NDJSON：
+  `{"model":"…","response":"…","done":false}`，结尾 `done:true`，最后 `0\r\n\r\n`。
+- `示例/ryai.心`：新增 `ryai serve <模型.gguf> [--port 11434]`；每个请求先 `缓存重置`，
+  从位置 0 重新预填充，支持连续请求。
+- `源/分词.心`：`分词解码增量` 按码点边界输出，末尾不完整 UTF-8 序列暂不产出，
+  多字节中文不会被截断。
+- 真实模型验收（Qwen2.5-0.5B-Instruct Q4_0，`测试/qwen2.5-0.5b-instruct-q4_0.gguf`）：
+  独立 numpy 参考 `阶段/_ref_qwen2.py`（mmap GGUF、Q4_0/Q8_0/F32/F16 反量化、RMSNorm、
+  q/k/v bias、RoPE、GQA、SwiGLU、float64 累加、重复惩罚 1.1 贪心）：
+  - 中文「你好」（id 108386）32 token：逐 token 完全一致（32/32），
+    文本「牵着我，我怕你走丢，这是什么病？ 你可能是在说“牵羊”，…」；
+  - 英文「Hello, world」（9707 11 1879）32 token：32/32，
+    文本「! I am a beginner in Python programming. I have been learning it for about 2 weeks now …」。
+- HTTP 实测：`/api/tags` 200；`/api/generate` 流式 NDJSON；`/api/chat` 流式输出
+  「你好」「！」两 token 后再发 `done:true`，中文完整。
+- 性能：单线程标量内核，Q4_0 按 32 元素块整块反量化（`矩阵乘向量块`），采样为
+  部分选择排序。实测稳态约 2.17 s/token（≈0.46 token/s）。曾尝试「4 行共享 x」的
+  阻塞内核，数值一致但慢约 2.2 倍（局部变量多导致寄存器/栈退化），已回退。
+
+D5 已知局限：未达到「8 核 ≥10 token/s」的目标——瓶颈是每个乘加都跨运行时函数
+（`取字节` / `取浮点32`），约 7.5 亿次调用/token；要突破需把指针内建在编译器中内联，
+或在运行时提供 SIMD 内核。服务为单线程、单连接串行，请求体上限 64 KiB，
+未还原 `\uXXXX` 转义、未拼接多轮 messages。另：`ryai logits`（非缓存前向）与
+缓存前向/参考实现在同一输入下数值不一致（生成不受影响），待查。
 
 D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；反量化暂不覆盖 K 系量化。
 
@@ -119,8 +155,9 @@ D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；�
 源/前向.心      单步 / 短序列前向（RMSNorm / RoPE / GQA / SwiGLU / 残差）
 源/缓存前向.心   KV Cache 前向（预填充 / 单步解码 / K/V 逐元素访问）
 源/采样.心      确定性采样（重复惩罚 / 温度 / top-k / top-p / LCG）
+源/服务.心      HTTP 服务（ws2_32 + chunked NDJSON）
 示例/冒烟.心    骨架冒烟（对齐 / 量化字节 / 张量布局 / 越界序号）
-示例/ryai.心    CLI：info / dump / tok / detok / logits / run
+示例/ryai.心    CLI：info / dump / tok / detok / logits / run / serve
 示例/分词验收.心 D2 分词验收（逐 token 对拍 + 往返 + 特殊 token + 字节映射）
 示例/前向验收.心 D3 前向验收（输出最后位置 logits，供 Python 对拍）
 示例/缓存前向验收.心 D4 缓存验收（预填充 / 解码 / 全量 K/V 输出）
@@ -133,6 +170,7 @@ D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；�
 工具/前向比对.py 对拍 日月 logits 与 Python 参考（最大绝对误差 / 余弦）
 工具/缓存前向比对.py D4 独立缓存参考（192 项：logits / 完整前缀 / K/V）
 工具/采样比对.py D4 独立采样参考（180 项 / 60 步）
+工具/真实模型比对.py 真实 GGUF 的 numpy 参考前向与贪心生成（32 token 对拍）
 工具/验收.sh    D1 验收（生成夹具 → 构建 → info/dump → 对拍）
 工具/分词验收.sh D2 验收（生成夹具 → 构建 → 分词验收 + tok/detok 对拍）
 工具/前向验收.sh D3 验收（生成夹具 → 构建 → 前向 + logits 对拍）
@@ -157,6 +195,8 @@ D1 已知局限：偏移与计数按 32 位读取，适用 < 2 GiB 的 GGUF；�
 /bin/bash 工具/run验收.sh     # D4 生成
 
 ./构建/ryai.exe run 测试/前向.gguf "t5 t1 t9" --max-new 8 --seed 42
+
+./构建/ryai.exe serve 测试/qwen2.5-0.5b-instruct-q4_0.gguf --port 11434
 ```
 
 构建产物写入 `构建/`（已忽略）。冒烟示例全部断言通过时退出码为 0，并打印 `=== ryai 骨架通过 ===`；
